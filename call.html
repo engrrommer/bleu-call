@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
 <title>Study Buddy</title>
 <meta name="study-buddy" content="opens-study-buddy">
 <style>
@@ -34,10 +34,10 @@
 <div id="help">Study Buddy is not showing? 1) <a id="direct" target="_blank" rel="noopener">Open it directly</a> and sign in to Google. 2) In Chrome settings, allow third-party cookies for this page. 3) <a href="#setup">Check the link</a>, then reload.</div>
 <script>
 // PASTE YOUR WEB APP LINK between the quotes, so this page opens on every phone and computer without asking:
-const MY_APP = 'https://script.google.com/macros/s/AKfycby_pYLvoMPR6F2Y0quhnPo6wAgXpAofAqIDFXTO26Tn73Pix4y4MnJLY7rxVgxpUhr-GA/exec';
+const MY_APP = '';
 
 // This page listens for your Study Buddy (the window that opened it, or the one shown inside it).
-// With instant voice on, the sound goes to Google's live voice AI. Otherwise the browser turns it into words. Nothing is saved here.
+// In lecture mode it hears only the tab you choose to share. With instant voice on, the sound goes to Google's live voice AI. Otherwise the browser turns it into words. Nothing is saved here.
 const $ = id => document.getElementById(id);
 const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
 const PAUSE = 1200; // how long to wait after she stops talking (milliseconds)
@@ -51,21 +51,27 @@ window.addEventListener('message', e => {
   // accept messages only from the Apps Script window that opened this page
   if (!e.source || !(frame ? inFrame(e.source) : e.source === window.opener) || !/^https:\/\/[\w-]+\.googleusercontent\.com$/.test(e.origin) || !e.data || !e.data.bibo) return;
   const d = e.data;
+  if (d.type === 'here') { clearTimeout(slow); if (handheld) document.body.className = 'app'; return; }
   if (d.type === 'loaded') { clearTimeout(slow); $('help').className = ''; return; }
   if (frame && d.type === 'open') { // the Mic button inside the app
     app = e.source; home = e.origin;
-    if (!Speech) return tell({ type: 'problem', text: 'This browser cannot listen. Please use Chrome or Edge.' });
-    blocked = muted = false; mode = 'waiting';
+    if (!Speech && !canLive) return tell({ type: 'problem', text: 'This browser cannot listen. Please use Chrome or Edge.' });
+    blocked = muted = false; mode = 'waiting'; lastWords = Date.now(); stayAwake(true);
     return tell({ type: 'ready', live: canLive });
   }
+  if (frame && d.type === 'lecture') { app = e.source; home = e.origin; tell({ type: 'lecAsk' }); return startLecture(); }
   if (frame && e.source !== app) return;
+  if (d.type === 'lectureFlush') return lecture && lecture.flush();
+  if (d.type === 'lectureStop') return lecture && lecture.stop();
   home = e.origin;
+  if (d.type === 'music') { musicOn = d.on === true; if (!musicOn && !live) stopWatch(); else watchMic(); return; }
   if (d.type === 'live') return startLive(String(d.token || ''));
   if (live && d.type === 'text') return live.text(String(d.text || ''));
   if (live && d.type === 'toolDone') return live.toolDone(d);
   if (live && d.type === 'quiet') return live.quiet();
   if (live && d.type !== 'end') return; // the live voice does its own listening
   if (d.type === 'end' && live) live.stop();
+  if (d.type === 'end') { stopWatch(); musicOn = false; stayAwake(false); }
   if (d.type === 'hello' && ear) { ear.lang = d.lang; if (mode === 'waiting') show('waiting', 'Mic is ready.'); }
   if (d.type === 'listen') { if (d.note) $('heard').textContent = d.note; listen(); }
   if (d.type === 'thinking') { rest(); show('thinking', 'Bleu is thinking...'); }
@@ -73,10 +79,49 @@ window.addEventListener('message', e => {
   if (d.type === 'end') { if (!frame) return window.close(); rest(); show('off', ''); }
 });
 
+/* While music plays, this measures only how loud the mic is, to know when she speaks. The browser removes the music's own sound from it first. Nothing is recorded or sent. */
+let musicOn = false, gauge = null, wordsAt = 0, skip = 0;
+function makeGauge() {
+  let floor = 0.004, loud = 0, quietAt = 0, on = false;
+  return { last: 0, stop() { if (on) tell({ type: 'voice', on: on = false }); }, hear(level) { // about 20 times a second
+    const now = Date.now(), limit = Math.max(0.012, floor * 3), high = level > limit;
+    floor = Math.min(0.02, floor + (level - floor) * (level < floor ? 0.3 : high ? 0.0005 : 0.02)); // learns the room's own noise
+    loud = high ? loud + 1 : 0;
+    if (loud >= 3) { quietAt = now + 700; this.last = now; if (!on) tell({ type: 'voice', on: on = true }); }
+    else if (on && now > quietAt) tell({ type: 'voice', on: on = false });
+  } };
+}
+async function watchMic() { // normal voice only; instant voice measures its own sound
+  if (handheld || gauge || live || !musicOn || !home || !navigator.mediaDevices) return;
+  const g = gauge = makeGauge(), end = g.stop; let stream = null, ctx = null, timer = null, over = false;
+  g.stop = () => { over = true; end(); clearInterval(timer); if (stream) stream.getTracks().forEach(t => t.stop()); if (ctx) ctx.close().catch(() => {}); if (gauge === g) gauge = null; };
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+    if (over) return stream.getTracks().forEach(t => t.stop());
+    ctx = new AudioContext(); ctx.resume();
+    const meter = ctx.createAnalyser(), wave = new Float32Array(meter.fftSize = 1024); ctx.createMediaStreamSource(stream).connect(meter);
+    timer = setInterval(() => { if (ctx.state !== 'running') return; g.ready = true; meter.getFloatTimeDomainData(wave); g.hear(muted ? 0 : loudness(wave, 1)); }, 50);
+  } catch (e) { g.stop(); } // it still works, only the volume reacts later
+}
+const stopWatch = () => { if (gauge) gauge.stop(); };
+const loudness = (wave, full) => { let t = 0; for (const v of wave) t += v * v; return Math.sqrt(t / wave.length) / full; };
+const onlyMusic = () => musicOn && handheld || musicOn && !!gauge && !!gauge.ready && gauge.last < wordsAt - 4000; // words were heard, but she was not speaking: that is the singer. Phones cannot measure this, so there she says "Bleu" first
+
+// phones: keep the screen on while the mic is on, and turn the mic off when she leaves the page
+let awake = null, lastWords = 0;
+async function stayAwake(on) {
+  if (!handheld || !navigator.wakeLock) return;
+  if (!on) { if (awake) awake.release().catch(() => {}); awake = null; return; }
+  try { const lock = await navigator.wakeLock.request('screen'); if (awake) lock.release(); else awake = lock; } catch (e) { /* low battery: the phone decides */ }
+}
+function micAway(note) { if (live) live.stop(); rest(); show('off', ''); stayAwake(false); tell({ type: 'problem', text: note }); }
+document.addEventListener('visibilitychange', () => { if (handheld && frame && document.hidden && (live || ['listening', 'thinking', 'speaking'].includes(mode))) micAway('I turned the mic off while you were away. Tap it to talk again.'); });
+
 function listen() {
   if (blocked) return;
+  if (!ear) return tell({ type: 'problem', text: 'This browser cannot listen right now. Please use Chrome.' });
   if (muted) return show('muted', 'Mic is paused.');
-  words = '';
+  words = ''; skip = 0; watchMic();
   show('listening', 'Mic is on. Just talk.');
   try { ear.start(); } catch (e) { /* already listening */ }
 }
@@ -93,13 +138,14 @@ let live = null;
 const b64 = buffer => { const u = new Uint8Array(buffer); let t = ''; for (let i = 0; i < u.length; i += 4096) t += String.fromCharCode.apply(null, u.subarray(i, i + 4096)); return btoa(t); };
 async function startLive(token) {
   if (live) live.stop();
+  stopWatch(); const ears = makeGauge();
   rest(); mode = 'live'; if (!frame) show('waiting', 'Connecting...');
   const me = live = { ready: false }, parts = []; let ws = null, stream = null, inCtx = null, outCtx = null, nextAt = 0, playing = new Set(), dropping = false, talkingNow = false, lastTalk = Date.now(), meSaid = '', bleuSaid = '', idle = null, done = false, connect = null;
   const speakState = on => { if (on !== talkingNow) { talkingNow = on; tell({ type: 'talking', on }); if (!frame) show(on ? 'speaking' : 'listening', on ? 'Bleu is talking. You can interrupt.' : 'Mic is on. Just talk.'); } };
   const flush = () => { playing.forEach(n => { n.onended = null; try { n.stop(); } catch (e) { /* already done */ } }); playing.clear(); nextAt = 0; speakState(false); };
   const close = () => {
     if (done) return; done = true; if (live === me) live = null;
-    clearInterval(idle); clearTimeout(connect); flush();
+    clearInterval(idle); clearTimeout(connect); ears.stop(); flush();
     if (stream) stream.getTracks().forEach(t => t.stop());
     [inCtx, outCtx].forEach(c => { if (c) c.close().catch(() => {}); });
     if (ws) { ws.onclose = ws.onmessage = ws.onerror = null; try { ws.close(); } catch (e) { /* closed */ } }
@@ -126,7 +172,7 @@ async function startLive(token) {
     const s = m.serverContent; if (!s) return;
     if (s.interrupted) { flush(); dropping = false; endTurn(); } // she started talking over him
     if (s.inputTranscription && s.inputTranscription.text) { if (bleuSaid) endTurn(); meSaid += s.inputTranscription.text; lastTalk = Date.now(); dropping = false; $('heard').textContent = '“' + meSaid + '”'; tell({ type: 'heard', text: meSaid }); }
-    if (s.outputTranscription && s.outputTranscription.text) { bleuSaid += s.outputTranscription.text; tell({ type: 'said', text: bleuSaid }); }
+    if (s.outputTranscription && s.outputTranscription.text) { bleuSaid += s.outputTranscription.text; tell({ type: 'said', text: bleuSaid, wait: Math.max(0, Math.round((nextAt - outCtx.currentTime) * 1000)) }); }
     ((s.modelTurn || {}).parts || []).forEach(p => { if (p.inlineData && p.inlineData.data && !dropping) play(p.inlineData.data); });
     if (s.turnComplete) { dropping = false; endTurn(); }
   };
@@ -138,7 +184,7 @@ async function startLive(token) {
     const code = URL.createObjectURL(new Blob([MIC_CODE], { type: 'text/javascript' })); await inCtx.audioWorklet.addModule(code); URL.revokeObjectURL(code);
     if (done) return;
     const mic = new AudioWorkletNode(inCtx, 'mic', { numberOfOutputs: 0 }); inCtx.createMediaStreamSource(stream).connect(mic);
-    mic.port.onmessage = e => { if (me.ready && !muted) send({ realtimeInput: { audio: { mimeType: 'audio/pcm;rate=16000', data: b64(e.data) } } }); };
+    mic.port.onmessage = e => { if (me.ready) ears.hear(muted ? 0 : loudness(new Int16Array(e.data), 32768)); if (me.ready && !muted) send({ realtimeInput: { audio: { mimeType: 'audio/pcm;rate=16000', data: b64(e.data) } } }); };
     connect = setTimeout(() => fail('No answer from the voice server.'), 12000);
     ws = new WebSocket(LIVE_URL + encodeURIComponent(token));
     ws.onopen = () => send({ setup: {} }); // the real setup is locked inside the pass
@@ -151,7 +197,57 @@ async function startLive(token) {
     fail(e.message);
   }
 }
-function rest() { clearTimeout(timer); try { ear.abort(); } catch (e) { /* not listening */ } }
+/* lecture mode: hears the tab she chose to share and takes a picture when the slide changes. Nothing is saved here. */
+let lecture = null;
+const HZ = 12000, PART = 240, MAX_LECTURE = 3 * 3600; // clear enough for speech, in parts of 4 minutes
+function wav(list, n) {
+  const b = new ArrayBuffer(44 + n * 2), v = new DataView(b), w = (at, t) => [...t].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
+  w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, HZ, true); v.setUint32(28, HZ * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 2, true);
+  const out = new Int16Array(b, 44); let at = 0; list.forEach(x => { out.set(x, at); at += x.length; }); return b;
+}
+async function startLecture() {
+  if (lecture) lecture.stop(true);
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) return tell({ type: 'lecFail', text: 'This browser cannot share a tab. Please use Chrome or Edge on a computer.' });
+  let stream;
+  try { stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 2, width: { max: 1600 } }, audio: { suppressLocalAudioPlayback: false, echoCancellation: false, noiseSuppression: false, autoGainControl: false }, systemAudio: 'include', windowAudio: 'system', surfaceSwitching: 'include', selfBrowserSurface: 'exclude' }); }
+  catch (e) { return tell({ type: 'lecFail', text: e.name === 'NotAllowedError' ? 'No tab was chosen.' : 'Could not open the sharing window. Please tap the button again.' }); }
+  const sound = stream.getAudioTracks()[0], picture = stream.getVideoTracks()[0];
+  if (!sound) { stream.getTracks().forEach(t => t.stop()); return tell({ type: 'lecFail', text: 'The sound was not shared. Try again and turn on "Also share tab audio".' }); }
+  const ctx = new AudioContext({ sampleRate: HZ }), me = lecture = {}; let list = [], n = 0, total = 0, partFrom = 0, shots = [], lastLook = null, done = false, loud = 0, looking = false;
+  const canvas = document.createElement('canvas'), tiny = document.createElement('canvas'); tiny.width = 32; tiny.height = 18;
+  const grab = window.ImageCapture && picture ? new ImageCapture(picture) : null; // works even when this page is behind the lecture
+  const look = async () => { // keeps a picture only when the slide changed
+    if (!grab || looking || done) return; looking = true;
+    try {
+      const f = await grab.grabFrame(), t = tiny.getContext('2d', { willReadFrequently: true }); t.drawImage(f, 0, 0, 32, 18);
+      const px = t.getImageData(0, 0, 32, 18).data, now = []; for (let i = 0; i < px.length; i += 4) now.push((px[i] + px[i + 1] + px[i + 2]) / 3);
+      const diff = lastLook ? now.reduce((a, x, i) => a + Math.abs(x - lastLook[i]), 0) / now.length : 99;
+      if (diff > 5) { lastLook = now; const k = Math.min(1, 1100 / f.width); canvas.width = Math.round(f.width * k); canvas.height = Math.round(f.height * k); canvas.getContext('2d').drawImage(f, 0, 0, canvas.width, canvas.height); shots.push(canvas.toDataURL('image/jpeg', 0.65)); if (shots.length > 6) shots.splice(1, 1); }
+      f.close();
+    } catch (e) { /* the tab was not ready */ }
+    looking = false;
+  };
+  me.flush = () => { if (n < HZ * 5) return; tell({ type: 'lecPart', audio: b64(wav(list, n)), shots, from: partFrom, secs: total / HZ }); list = []; n = 0; shots = []; partFrom = total / HZ; };
+  me.stop = silent => { if (done) return; if (!silent) me.flush(); done = true; if (lecture === me) lecture = null; stream.getTracks().forEach(t => { t.onended = null; t.stop(); }); ctx.close().catch(() => {}); if (!silent) tell({ type: 'lecOff' }); };
+  try {
+    ctx.resume(); const code = URL.createObjectURL(new Blob([MIC_CODE], { type: 'text/javascript' })); await ctx.audioWorklet.addModule(code); URL.revokeObjectURL(code);
+    const node = new AudioWorkletNode(ctx, 'mic', { numberOfOutputs: 0 }); ctx.createMediaStreamSource(new MediaStream([sound])).connect(node);
+    let second = 0, nextLook = 0;
+    node.port.onmessage = e => { // the sound itself is the clock, because timers sleep when this page is hidden
+      if (done) return;
+      const x = new Int16Array(e.data); list.push(x); n += x.length; total += x.length;
+      for (let i = 0; i < x.length; i += 8) if (Math.abs(x[i]) > 250) { loud = total; break; }
+      const s = Math.floor(total / HZ);
+      if (s !== second) { second = s; tell({ type: 'lecTime', secs: s, quiet: s > 25 && total - loud > HZ * 25 }); }
+      if (s >= nextLook) { nextLook = s + 10; look(); }
+      if (n >= HZ * PART) me.flush();
+      if (s >= MAX_LECTURE) me.stop();
+    };
+    sound.onended = () => me.stop(); if (picture) picture.onended = () => me.stop(); // "Stop sharing" ends the lecture too
+    tell({ type: 'lecOn' });
+  } catch (e) { me.stop(true); tell({ type: 'lecFail', text: e.message }); }
+}
+function rest() { clearTimeout(timer); skip = 0; try { ear.abort(); } catch (e) { /* not listening */ } }
 function finish() {
   const text = words.trim();
   if (!text || mode !== 'listening') return;
@@ -176,8 +272,16 @@ function openApp() {
   document.body.className = ok ? 'app' : 'app setup';
   $('link').value = link;
   if (!ok) return;
-  // phones and tablets: open the app itself. Their browsers block a Google sign-in inside another page, and they use the keyboard's mic
-  if (handheld) { document.body.className = 'app going'; return location.replace(link + '?stay=1'); }
+  // phones and tablets: show the app inside this page, so the mic works hands-free. If the phone blocks that (most iPhones), open the app itself
+  if (handheld) {
+    const direct = () => { try { localStorage.setItem('studyBuddyDirect', Date.now()); } catch (e) { /* storage is off */ } location.replace(link + '?stay=1'); };
+    let refused = 0; try { refused = Number(localStorage.getItem('studyBuddyDirect')) || 0; } catch (e) { /* storage is off */ }
+    document.body.className = 'app going';
+    if (location.hash !== '#mic' && Date.now() - refused < (/Android/i.test(navigator.userAgent) ? 10 * 60000 : 24 * 3600000)) return location.replace(link + '?stay=1'); // it was blocked a short time ago
+    clearTimeout(slow); slow = setTimeout(direct, 25000);
+    frame.onload = () => { if (document.body.className === 'app going') { clearTimeout(slow); slow = setTimeout(direct, 9000); } };
+    frame.src = link; return;
+  }
   $('direct').href = link + '?stay=1'; frame.src = link;
   slow = setTimeout(() => $('help').className = 'on', 20000);
 }
@@ -205,12 +309,20 @@ else {
   makeEar();
   window.opener.postMessage({ bibo: true, type: 'ready', live: canLive }, '*'); // says only "ready", no private data
 }
+// Android sends "ano", "ano ang", "ano ang COP" as three results: keep only the longest
+const joined = list => list.reduce((all, t) => { const last = all[all.length - 1]; if (handheld && last !== undefined && t.toLowerCase().startsWith(last.toLowerCase())) all.pop(); if (t) all.push(t); return all; }, []).join(' ').trim();
 function makeEar() {
   ear = new Speech();
-  ear.lang = 'fil-PH'; ear.continuous = true; ear.interimResults = true;
+  ear.lang = 'fil-PH'; ear.continuous = !handheld; // phones repeat words in continuous mode, so they listen one sentence at a time
+  ear.interimResults = true;
   ear.onresult = e => {
     if (mode !== 'listening') return;
-    words = [...e.results].map(r => r[0].transcript.trim()).join(' ');
+    if (!words) wordsAt = Date.now();
+    words = joined([...e.results].slice(skip).map(r => r[0].transcript.trim())); lastWords = Date.now();
+    if (!words) return;
+    if (onlyMusic() && !/\b(bleu|blue|blu)\b/i.test(words)) { // forget the song's words, unless Bleu is called by name
+      const n = e.results.length; skip = e.results[n - 1].isFinal ? n : n - 1; words = ''; return;
+    }
     $('heard').textContent = '“' + words + '”'; if (frame) tell({ type: 'heard', text: words });
     clearTimeout(timer); timer = setTimeout(finish, PAUSE);
   };
@@ -222,8 +334,10 @@ function makeEar() {
     else if (e.error === 'network') $('state').textContent = 'Weak connection. Trying again...';
   };
   ear.onend = () => { // browsers stop listening after a silence, so start again
+    skip = 0;
     if (mode !== 'listening' || blocked) return;
     if (words.trim()) return finish();
+    if (handheld && Date.now() - lastWords > IDLE) return micAway('Natahimik tayo, so I turned the mic off. Tap it when you need me. 💛');
     setTimeout(() => { if (mode === 'listening') try { ear.start(); } catch (e) { /* already on */ } }, 400);
   };
 }
@@ -233,7 +347,7 @@ $('mute').onclick = () => {
   if (live) { $('state').textContent = muted ? 'Mic is paused.' : 'Mic is on. Just talk.'; return; }
   if (muted && mode === 'listening') { rest(); show('muted', 'Mic is paused.'); } else if (!muted && mode === 'muted') listen();
 };
-window.addEventListener('pagehide', () => { if (live) live.stop(); tell({ type: 'bye' }); });
+window.addEventListener('pagehide', () => { if (lecture) lecture.stop(true); if (live) live.stop(); tell({ type: 'bye' }); });
 </script>
 </body>
 </html>
