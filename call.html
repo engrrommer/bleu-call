@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Study Buddy</title>
+<meta name="study-buddy" content="opens-study-buddy">
 <style>
   body { margin:0; min-height:100vh; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:12px; padding:14px; box-sizing:border-box; text-align:center; background:#f8f1e4; color:#3b2417; font:600 16px system-ui,"Segoe UI",sans-serif; }
   #ring { width:96px; height:96px; border-radius:50%; border:0; display:grid; place-items:center; font-size:42px; background:#f2b632; cursor:pointer; box-shadow:0 0 0 0 #f2b63280; }
@@ -81,14 +82,19 @@ function inFrame(w) { for (let i = 0; i < 6 && w && w !== window; i++) { if (w =
 let slow = null;
 function openApp() {
   let link = ''; try { link = localStorage.getItem('studyBuddyLink') || ''; } catch (e) { /* storage is off */ }
+  const sent = given(); // the link that Study Buddy itself put in the address
+  if (sent && !openApp.link && !link) { link = sent; try { localStorage.setItem('studyBuddyLink', link); } catch (e) { /* storage is off */ } }
+  const other = !!sent && !openApp.link && sent !== link; // a different app: ask before opening it
+  if (other) { link = sent; $('linkBad').textContent = 'This is a different Study Buddy link than before. Open it only if it is yours.'; }
   link = openApp.link || link;
-  const ok = isApp(link) && location.hash !== '#setup';
+  const ok = isApp(link) && !other && location.hash !== '#setup';
   document.body.className = ok ? 'app' : 'app setup';
   $('link').value = link;
   if (!ok) return;
-  $('direct').href = link; frame.src = link;
+  $('direct').href = link + '?stay=1'; frame.src = link;
   slow = setTimeout(() => $('help').className = 'on', 20000);
 }
+function given() { try { const t = decodeURIComponent((location.hash.match(/^#app=(.+)/) || [])[1] || ''); return isApp(t) ? t : ''; } catch (e) { return ''; } }
 const isApp = t => /^https:\/\/script\.google\.com\/(a\/[\w.-]+\/)?macros\/(u\/\d+\/)?s\/[\w-]+\/exec$/.test(t);
 $('setup').onsubmit = e => {
   e.preventDefault();
@@ -99,7 +105,7 @@ $('setup').onsubmit = e => {
   history.replaceState(null, '', location.pathname); openApp();
 };
 
-if (!window.opener) {
+if (!window.opener || location.hash.startsWith('#app=')) {
   frame = document.createElement('iframe'); frame.id = 'app'; frame.title = 'Study Buddy';
   frame.allow = 'autoplay; fullscreen; encrypted-media; picture-in-picture; clipboard-read; clipboard-write';
   document.body.prepend(frame);
