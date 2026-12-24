@@ -19,6 +19,7 @@
   #app { display:block; width:100%; height:100%; border:0; }
   #setup, #help { display:none; } body.app.setup #setup { display:block; max-width:460px; margin:12vh auto 0; padding:20px; } body.app.setup #app { display:none; }
   #setup input { box-sizing:border-box; width:100%; padding:13px; margin:12px 0; border:1px solid #d9c3a0; border-radius:12px; font:inherit; } #setup p { font-weight:500; line-height:1.5; }
+  body.going #app { visibility:hidden; } body.going::after { content:"Opening Study Buddy..."; position:fixed; inset:0; display:grid; place-items:center; }
   body.app #help.on { display:block; position:fixed; left:50%; bottom:16px; transform:translateX(-50%); width:min(520px,calc(100% - 32px)); box-sizing:border-box; padding:14px 16px; background:#3b2417; color:#fff; border-radius:14px; font-size:14px; line-height:1.5; } #help a { color:#ffd98a; }
   @media (prefers-reduced-motion:reduce) { #ring { animation:none !important; } }
 </style>
@@ -32,6 +33,9 @@
   <input id="link" type="url" placeholder="https://script.google.com/macros/s/.../exec" aria-label="Web app link" required><button class="b">Open Study Buddy</button><p id="linkBad" role="alert"></p></form>
 <div id="help">Study Buddy is not showing? 1) <a id="direct" target="_blank" rel="noopener">Open it directly</a> and sign in to Google. 2) In Chrome settings, allow third-party cookies for this page. 3) <a href="#setup">Check the link</a>, then reload.</div>
 <script>
+// PASTE YOUR WEB APP LINK between the quotes, so this page opens on every phone and computer without asking:
+const MY_APP = '';
+
 // This page only listens. It sends the words to your Study Buddy (the window that opened it, or the one shown inside it) and nowhere else.
 const $ = id => document.getElementById(id);
 const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -79,9 +83,12 @@ function finish() {
 
 // is this message from the app shown inside this page? (Apps Script puts it a few frames deep)
 function inFrame(w) { for (let i = 0; i < 6 && w && w !== window; i++) { if (w === frame.contentWindow) return true; w = w.parent; } return false; }
+const handheld = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
 let slow = null;
 function openApp() {
   let link = ''; try { link = localStorage.getItem('studyBuddyLink') || ''; } catch (e) { /* storage is off */ }
+  const mine = MY_APP.trim().split(/[?#]/)[0];
+  if (isApp(mine) && location.hash !== '#setup') openApp.link = mine; // written in this file, so no need to ask
   const sent = given(); // the link that Study Buddy itself put in the address
   if (sent && !openApp.link && !link) { link = sent; try { localStorage.setItem('studyBuddyLink', link); } catch (e) { /* storage is off */ } }
   const other = !!sent && !openApp.link && sent !== link; // a different app: ask before opening it
@@ -91,6 +98,8 @@ function openApp() {
   document.body.className = ok ? 'app' : 'app setup';
   $('link').value = link;
   if (!ok) return;
+  // phones and tablets: open the app itself. Their browsers block a Google sign-in inside another page, and they use the keyboard's mic
+  if (handheld) { document.body.className = 'app going'; return location.replace(link + '?stay=1'); }
   $('direct').href = link + '?stay=1'; frame.src = link;
   slow = setTimeout(() => $('help').className = 'on', 20000);
 }
