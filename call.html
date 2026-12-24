@@ -69,12 +69,14 @@ window.addEventListener('message', e => {
   if (live && d.type === 'text') return live.text(String(d.text || ''));
   if (live && d.type === 'toolDone') return live.toolDone(d);
   if (live && d.type === 'quiet') return live.quiet();
+  if (live && d.type === 'hello') return;
   if (live && d.type !== 'end') return; // the live voice does its own listening
   if (d.type === 'end' && live) live.stop();
-  if (d.type === 'end') { stopWatch(); musicOn = false; stayAwake(false); }
+  if (d.type === 'end') { stopWatch(); musicOn = false; stayAwake(false); clearTimeout(dozeTimer); }
+  if (d.type === 'hello') { nameFirst = d.nameFirst === true; toldAwake = null; openUntil = 0; }
   if (d.type === 'hello' && ear) { ear.lang = d.lang; if (mode === 'waiting') show('waiting', 'Mic is ready.'); }
-  if (d.type === 'listen') { if (d.note) $('heard').textContent = d.note; listen(); }
-  if (d.type === 'thinking') { rest(); show('thinking', 'Bleu is thinking...'); }
+  if (d.type === 'listen') { if (d.note) $('heard').textContent = d.note; if (d.asleep) openUntil = 0; else wake(FOLLOW_UP); listen(); }
+  if (d.type === 'thinking') { rest(); show('thinking', 'Bleu is thinking...'); tellAwake(); }
   if (d.type === 'speaking') { rest(); show('speaking', 'Bleu is talking. Tap him to interrupt.'); }
   if (d.type === 'end') { if (!frame) return window.close(); rest(); show('off', ''); }
 });
@@ -87,8 +89,9 @@ function makeGauge() {
     const now = Date.now(), limit = Math.max(0.012, floor * 3), high = level > limit;
     floor = Math.min(0.02, floor + (level - floor) * (level < floor ? 0.3 : high ? 0.0005 : 0.02)); // learns the room's own noise
     loud = high ? loud + 1 : 0;
-    if (loud >= 3) { quietAt = now + 700; this.last = now; if (!on) tell({ type: 'voice', on: on = true }); }
-    else if (on && now > quietAt) tell({ type: 'voice', on: on = false });
+    if (loud >= 3) { quietAt = now + 700; this.last = now; }
+    const talks = now < quietAt && !resting(); // singing or solving out loud does not lower the music
+    if (talks !== on) tell({ type: 'voice', on: on = talks });
   } };
 }
 async function watchMic() { // normal voice only; instant voice measures its own sound
@@ -117,12 +120,26 @@ async function stayAwake(on) {
 function micAway(note) { if (live) live.stop(); rest(); show('off', ''); stayAwake(false); tell({ type: 'problem', text: note }); }
 document.addEventListener('visibilitychange', () => { if (handheld && frame && document.hidden && (live || ['listening', 'thinking', 'speaking'].includes(mode))) micAway('I turned the mic off while you were away. Tap it to talk again.'); });
 
+/* "Bleu" first: while he rests, words without his name are thrown away, so she can sing or solve out loud.
+   Calling him wakes him up. After his answer he stays awake a few seconds, so she can follow up without his name. */
+const NAME = /(^|[^\p{L}])(bleu|blue|blu|bloo|blew|bluh)(?![\p{L}])/iu, ONLY_NAME = /^\s*(hey|hi|hello|hoy|uy|ok|okay)?[\s,]*(bleu|blue|blu|bloo|blew|bluh)[\s,.!?]*$/iu;
+const FOLLOW_UP = 8000;
+let nameFirst = false, openUntil = 0, dozeTimer = null, toldAwake = null;
+const resting = () => nameFirst && Date.now() > openUntil && !['thinking', 'speaking'].includes(mode) && !(live && !live.dozing);
+function tellAwake() { const on = !resting(); if (on !== toldAwake) { toldAwake = on; tell({ type: 'awake', on }); } }
+function wake(ms) {
+  if (!nameFirst) return;
+  openUntil = Math.max(openUntil, Date.now() + ms); tellAwake();
+  clearTimeout(dozeTimer); dozeTimer = setTimeout(tellAwake, openUntil - Date.now() + 50);
+}
+function called() { wake(FOLLOW_UP); tell({ type: 'called' }); } // she said only his name
+
 function listen() {
   if (blocked) return;
   if (!ear) return tell({ type: 'problem', text: 'This browser cannot listen right now. Please use Chrome.' });
   if (muted) return show('muted', 'Mic is paused.');
   words = ''; skip = 0; watchMic();
-  show('listening', 'Mic is on. Just talk.');
+  show('listening', 'Mic is on. Just talk.'); tellAwake();
   try { ear.start(); } catch (e) { /* already listening */ }
 }
 /* instant voice: sends the microphone to Google's live voice AI and plays its voice.
@@ -141,17 +158,18 @@ async function startLive(token) {
   stopWatch(); const ears = makeGauge();
   rest(); mode = 'live'; if (!frame) show('waiting', 'Connecting...');
   const me = live = { ready: false }, parts = []; let ws = null, stream = null, inCtx = null, outCtx = null, nextAt = 0, playing = new Set(), dropping = false, talkingNow = false, lastTalk = Date.now(), meSaid = '', bleuSaid = '', idle = null, done = false, connect = null;
-  const speakState = on => { if (on !== talkingNow) { talkingNow = on; tell({ type: 'talking', on }); if (!frame) show(on ? 'speaking' : 'listening', on ? 'Bleu is talking. You can interrupt.' : 'Mic is on. Just talk.'); } };
+  let tools = 0, dozer = null;
+  const speakState = on => { if (on !== talkingNow) { talkingNow = on; lastTalk = Date.now(); tell({ type: 'talking', on }); if (!frame) show(on ? 'speaking' : 'listening', on ? 'Bleu is talking. You can interrupt.' : 'Mic is on. Just talk.'); } };
   const flush = () => { playing.forEach(n => { n.onended = null; try { n.stop(); } catch (e) { /* already done */ } }); playing.clear(); nextAt = 0; speakState(false); };
   const close = () => {
     if (done) return; done = true; if (live === me) live = null;
-    clearInterval(idle); clearTimeout(connect); ears.stop(); flush();
+    clearInterval(idle); clearInterval(dozer); clearTimeout(connect); ears.stop(); flush();
     if (stream) stream.getTracks().forEach(t => t.stop());
     [inCtx, outCtx].forEach(c => { if (c) c.close().catch(() => {}); });
     if (ws) { ws.onclose = ws.onmessage = ws.onerror = null; try { ws.close(); } catch (e) { /* closed */ } }
     mode = 'waiting';
   };
-  const fail = text => { const was = me.ready; if (done) return; close(); tell(was ? { type: 'liveEnd', text } : { type: 'liveFail', text }); };
+  const fail = text => { const was = me.ready; if (done) return; close(); tell(was ? { type: 'liveEnd', text, asleep: me.dozing } : { type: 'liveFail', text }); };
   const send = data => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(data)); };
   const endTurn = () => { if (meSaid.trim() || bleuSaid.trim()) tell({ type: 'turn', me: meSaid, bleu: bleuSaid }); meSaid = bleuSaid = ''; };
   const play = data => {
@@ -159,16 +177,16 @@ async function startLive(token) {
     for (let i = 0; i < n; i++) { let v = raw.charCodeAt(i * 2) | raw.charCodeAt(i * 2 + 1) << 8; if (v > 32767) v -= 65536; ch[i] = v / 32768; }
     const node = outCtx.createBufferSource(); node.buffer = buf; node.connect(outCtx.destination);
     nextAt = Math.max(nextAt, outCtx.currentTime + 0.04); node.start(nextAt); nextAt += buf.duration;
-    playing.add(node); speakState(true); lastTalk = Date.now();
+    if (me.dozing) me.undoze(''); playing.add(node); speakState(true); lastTalk = Date.now();
     node.onended = () => { playing.delete(node); if (!playing.size) speakState(false); };
   };
   me.stop = close;
-  me.text = text => { if (text) { lastTalk = Date.now(); send({ realtimeInput: { text } }); } };
+  me.text = text => { if (text) { if (me.dozing) me.undoze(''); lastTalk = Date.now(); send({ realtimeInput: { text } }); } };
   me.quiet = () => { flush(); dropping = true; }; // the rest of this answer is not played
-  me.toolDone = d => { lastTalk = Date.now(); send({ toolResponse: { functionResponses: [{ id: d.id, name: d.name, response: { result: String(d.result || '') } }] } }); };
+  me.toolDone = d => { tools = Math.max(0, tools - 1); lastTalk = Date.now(); send({ toolResponse: { functionResponses: [{ id: d.id, name: d.name, response: { result: String(d.result || '') } }] } }); };
   const onData = m => {
-    if (m.setupComplete) { me.ready = true; clearTimeout(connect); tell({ type: 'liveOn' }); if (!frame) show('listening', 'Mic is on. Just talk.'); return; }
-    if (m.toolCall) (m.toolCall.functionCalls || []).forEach(f => { endTurn(); tell({ type: 'tool', id: f.id, name: f.name, args: f.args || {} }); });
+    if (m.setupComplete) { me.ready = true; clearTimeout(connect); lastTalk = Date.now(); tell({ type: 'liveOn' }); toldAwake = null; tellAwake(); if (nameFirst) dozer = setInterval(() => { if (!talkingNow && !tools && Date.now() - Math.max(lastTalk, Math.min(ears.last, lastTalk + 30000)) > FOLLOW_UP) me.doze(); if (tools && Date.now() - lastTalk > 90000) tools = 0; }, 500); if (!frame) show('listening', 'Mic is on. Just talk.'); return; }
+    if (m.toolCall) (m.toolCall.functionCalls || []).forEach(f => { endTurn(); tools++; if (me.dozing) me.undoze(''); tell({ type: 'tool', id: f.id, name: f.name, args: f.args || {} }); });
     const s = m.serverContent; if (!s) return;
     if (s.interrupted) { flush(); dropping = false; endTurn(); } // she started talking over him
     if (s.inputTranscription && s.inputTranscription.text) { if (bleuSaid) endTurn(); meSaid += s.inputTranscription.text; lastTalk = Date.now(); dropping = false; $('heard').textContent = '“' + meSaid + '”'; tell({ type: 'heard', text: meSaid }); }
@@ -176,22 +194,32 @@ async function startLive(token) {
     ((s.modelTurn || {}).parts || []).forEach(p => { if (p.inlineData && p.inlineData.data && !dropping) play(p.inlineData.data); });
     if (s.turnComplete) { dropping = false; endTurn(); }
   };
+  // resting: nothing is sent to the live voice. Only the normal ear waits for his name
+  me.doze = () => { if (done || me.dozing || !ear) return; me.dozing = true; endTurn(); ears.stop(); stream.getTracks().forEach(t => t.stop()); openUntil = 0; words = ''; skip = 0; mode = 'listening'; lastWords = Date.now(); try { ear.start(); } catch (e) { /* already on */ } tellAwake(); };
+  me.undoze = async (text, hello) => {
+    if (done || !me.dozing) return; me.dozing = false; rest(); mode = 'live'; lastTalk = Date.now(); tellAwake();
+    if (hello) tell({ type: 'called' });
+    if (text) { meSaid = text; tell({ type: 'heard', text }); send({ realtimeInput: { text } }); }
+    try { const next = await openMic(); if (done || me.dozing) return next.getTracks().forEach(t => t.stop()); stream = next; inCtx.createMediaStreamSource(stream).connect(mic); } catch (e) { fail(e.message); }
+  };
+  const openMic = () => navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+  let mic = null;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+    stream = await openMic();
     if (done) return stream.getTracks().forEach(t => t.stop());
     inCtx = new AudioContext({ sampleRate: 16000 }); outCtx = new AudioContext({ sampleRate: 24000 });
     inCtx.resume(); outCtx.resume();
     const code = URL.createObjectURL(new Blob([MIC_CODE], { type: 'text/javascript' })); await inCtx.audioWorklet.addModule(code); URL.revokeObjectURL(code);
     if (done) return;
-    const mic = new AudioWorkletNode(inCtx, 'mic', { numberOfOutputs: 0 }); inCtx.createMediaStreamSource(stream).connect(mic);
-    mic.port.onmessage = e => { if (me.ready) ears.hear(muted ? 0 : loudness(new Int16Array(e.data), 32768)); if (me.ready && !muted) send({ realtimeInput: { audio: { mimeType: 'audio/pcm;rate=16000', data: b64(e.data) } } }); };
+    mic = new AudioWorkletNode(inCtx, 'mic', { numberOfOutputs: 0 }); inCtx.createMediaStreamSource(stream).connect(mic);
+    mic.port.onmessage = e => { if (me.dozing) return; if (me.ready) ears.hear(muted ? 0 : loudness(new Int16Array(e.data), 32768)); if (me.ready && !muted) send({ realtimeInput: { audio: { mimeType: 'audio/pcm;rate=16000', data: b64(e.data) } } }); };
     connect = setTimeout(() => fail('No answer from the voice server.'), 12000);
     ws = new WebSocket(LIVE_URL + encodeURIComponent(token));
     ws.onopen = () => send({ setup: {} }); // the real setup is locked inside the pass
     let line = Promise.resolve(); // keeps the messages in order
     ws.onmessage = e => { line = line.then(async () => { const t = typeof e.data === 'string' ? e.data : await e.data.text(); if (!done) onData(JSON.parse(t)); }).catch(x => console.warn(x)); };
     ws.onclose = e => fail((e.code || '') + ' ' + (e.reason || 'The voice connection closed.'));
-    idle = setInterval(() => { if (!talkingNow && Date.now() - lastTalk > IDLE) { close(); tell({ type: 'liveEnd', idle: true }); } }, 5000);
+    idle = setInterval(() => { if (!talkingNow && Date.now() - lastTalk > IDLE) { const asleep = me.dozing; close(); tell({ type: 'liveEnd', idle: !asleep, asleep }); } }, 5000);
   } catch (e) {
     if (e.name === 'NotAllowedError' || e.name === 'NotFoundError') { close(); return tell({ type: 'problem', text: e.name === 'NotFoundError' ? 'No microphone found.' : 'Please allow the microphone (the icon beside the web address), then turn the mic on again.' }); }
     fail(e.message);
@@ -251,8 +279,11 @@ function rest() { clearTimeout(timer); skip = 0; try { ear.abort(); } catch (e) 
 function finish() {
   const text = words.trim();
   if (!text || mode !== 'listening') return;
-  rest(); show('thinking', 'Bleu is thinking...');
-  tell({ type: 'say', text });
+  if (nameFirst && ONLY_NAME.test(text)) { words = ''; if (live) { rest(); return live.undoze('', true); } called(); return rest(); } // the mic starts again by itself
+  rest(); const ask = nameFirst ? text.replace(/^\s*(hey|hi|hoy|uy|ok|okay)?[\s,]*(bleu|blue|blu|bloo|blew|bluh)[\s,.!?]+/iu, '') : text;
+  if (live) return live.undoze(ask);
+  show('thinking', 'Bleu is thinking...');
+  tell({ type: 'say', text: ask });
 }
 
 // is this message from the app shown inside this page? (Apps Script puts it a few frames deep)
@@ -320,9 +351,10 @@ function makeEar() {
     if (!words) wordsAt = Date.now();
     words = joined([...e.results].slice(skip).map(r => r[0].transcript.trim())); lastWords = Date.now();
     if (!words) return;
-    if (onlyMusic() && !/\b(bleu|blue|blu)\b/i.test(words)) { // forget the song's words, unless Bleu is called by name
+    if ((resting() || onlyMusic()) && !NAME.test(words)) { // not for Bleu: a song, or she is thinking out loud
       const n = e.results.length; skip = e.results[n - 1].isFinal ? n : n - 1; words = ''; return;
     }
+    wake(4000);
     $('heard').textContent = '“' + words + '”'; if (frame) tell({ type: 'heard', text: words });
     clearTimeout(timer); timer = setTimeout(finish, PAUSE);
   };
@@ -337,7 +369,7 @@ function makeEar() {
     skip = 0;
     if (mode !== 'listening' || blocked) return;
     if (words.trim()) return finish();
-    if (handheld && Date.now() - lastWords > IDLE) return micAway('Natahimik tayo, so I turned the mic off. Tap it when you need me. 💛');
+    if (handheld && Date.now() - lastWords > (nameFirst ? 5 : 1) * IDLE) return micAway('Natahimik tayo, so I turned the mic off. Tap it when you need me. 💛');
     setTimeout(() => { if (mode === 'listening') try { ear.start(); } catch (e) { /* already on */ } }, 400);
   };
 }
